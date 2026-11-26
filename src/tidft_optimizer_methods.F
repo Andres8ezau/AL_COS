@@ -290,17 +290,21 @@ CONTAINS
                                                             mult_shift, cp_before, & ! aeph: shift, C_P of the solve
                                                             r_ratio ! aeph: r/r_prev, -1 at the first update
       CHARACTER(LEN=6)                                   :: shift_src ! aeph: INPUT/AUTO, "*" = not applied
-      ! aeph: 3 - quasi-Newton (type-II Broyden) dual step mu <- mu + H y, H = 2 C_P I + K,
-      ! aeph: K learned in nu = mu + 2 C_P y coordinates (C_P independent in the linear model)
-      LOGICAL                                            :: qn_on, qn_started, qn_have_prev, &
-                                                            qn_backtracked, qn_rise, qn_ok
-      INTEGER                                            :: qn_n, qn_slow, jq, kq
-      REAL(KIND=dp)                                      :: qn_cp_prev, qn_eps_prev, eps_solved, &
-                                                            qn_dd, qn_hmin, qn_hmax, qn_stepmax
-      CHARACTER(LEN=9)                                   :: qn_action
-      REAL(KIND=dp), DIMENSION(:), ALLOCATABLE           :: qn_mu, qn_y, qn_mu_prev, qn_y_prev, &
-                                                            qn_dmu, qn_dy, qn_hdy, qn_step
-      REAL(KIND=dp), DIMENSION(:, :), ALLOCATABLE        :: qn_k, qn_kgood, qn_h, qn_htry, qn_sym
+      ! aeph: secant dual step (MULTIPLIER_SECANT): per constraint J, nu_J = mu_J + 2 C_P y_J
+      ! aeph: follows nu_J = mu*_J - K_J y_J (C_P independent); K_J from the last two updates
+      LOGICAL                                            :: sec_on, sec_have_prev, sec_same, &
+                                                            sec_rise, sec_nonconvex, sec_slow, &
+                                                            sec_clipped_star
+      INTEGER                                            :: sec_n, sec_jstar, sec_nlearn, jq
+      REAL(KIND=dp)                                      :: sec_k0, sec_floor, sec_dy, sec_kt, &
+                                                            sec_ext, sec_lim, sec_ymax_prev, &
+                                                            sec_eps_prev, sec_kt_star, sec_k_star, &
+                                                            sec_ratio, eps_solved
+      CHARACTER(LEN=9)                                   :: sec_action
+      LOGICAL, DIMENSION(:), ALLOCATABLE                 :: sec_known, sec_learned, sec_full, &
+                                                            sec_full_prev
+      REAL(KIND=dp), DIMENSION(:), ALLOCATABLE           :: sec_k, sec_y, sec_nu, sec_y_prev, &
+                                                            sec_nu_prev, sec_mu_old
       ! aeph: the det(phi) threshold is read from input (tidft_env%eps_det, default 1.0E-10)
       !REAL(KIND=dp), PARAMETER                           :: tau_c  ! aeph: ALM decrease ratio for mu in tidft_env%alm_decrease_ratio
       TYPE(cp_logger_type), POINTER                      :: logger
@@ -347,23 +351,19 @@ CONTAINS
                  tidft_env%nstates .GT. 1
       mult_on = row_exit .AND. tidft_env%loss_function_components(1)
       cur_state = tidft_env%nstates
-      ! aeph: 3 - quasi-Newton dual step (opt-in), state reset for every state
-      qn_on = mult_on .AND. tidft_env%multiplier_quasi_newton
-      qn_n = cur_state - 1
-      qn_started = .FALSE.
-      qn_have_prev = .FALSE.
-      qn_backtracked = .FALSE.
-      qn_slow = 0
-      qn_cp_prev = 0.0_dp
-      qn_eps_prev = 0.0_dp
+      ! aeph: secant dual step (opt-in), history reset for every state
+      sec_on = mult_on .AND. tidft_env%multiplier_secant
+      sec_n = cur_state - 1
+      sec_have_prev = .FALSE.
+      sec_eps_prev = 0.0_dp
       eps_solved = 0.0_dp
-      IF (qn_on) THEN
-         ALLOCATE (qn_mu(qn_n), qn_y(qn_n), qn_mu_prev(qn_n), qn_y_prev(qn_n), &
-                   qn_dmu(qn_n), qn_dy(qn_n), qn_hdy(qn_n), qn_step(qn_n))
-         ALLOCATE (qn_k(qn_n, qn_n), qn_kgood(qn_n, qn_n), qn_h(qn_n, qn_n), &
-                   qn_htry(qn_n, qn_n), qn_sym(qn_n, qn_n))
-         qn_k(:, :) = 0.0_dp
-         qn_kgood(:, :) = 0.0_dp
+      IF (sec_on) THEN
+         ALLOCATE (sec_k(sec_n), sec_y(sec_n), sec_nu(sec_n), sec_y_prev(sec_n), &
+                   sec_nu_prev(sec_n), sec_mu_old(sec_n))
+         ALLOCATE (sec_known(sec_n), sec_learned(sec_n), sec_full(sec_n), sec_full_prev(sec_n))
+         sec_k(:) = 0.0_dp
+         sec_known(:) = .FALSE.
+         sec_full_prev(:) = .FALSE.
       ENDIF
       residual = 0.0_dp
       residual_prev = -1.0_dp
@@ -453,7 +453,7 @@ CONTAINS
                  qs_env=qs_env, &
                  tidft_env=tidft_env, &
                  optimizer=tidft_env%tidft_optimizer_pcg)
-         ! aeph: 3 - tolerance of the solve just finished (secants only between equal tolerances)
+         ! aeph: tolerance of the solve just finished (noise floor of the secant)
          eps_solved = current_eps_scf
          ! aeph:  The constraint is measurable only when det(Phi) is above EPS_DET; otherwise it uses
          ! in ALM warm-up and behave like the plain penalty method.
@@ -648,103 +648,110 @@ CONTAINS
                lambda_dual = cp_before
                shift_src = TRIM(shift_src)//"*"
             ENDIF
-            IF (qn_on) THEN
-               ! aeph: 3 - quasi-Newton dual step mu <- mu + H y on the same residual as the fixed
-               ! aeph: step, y_J = -SQRT(Phi_II*Phi_JJ)*(Phi^-1)_JI (~ g_IJ), with H = 2 C_P I + K
-               DO jq = 1, qn_n
-                  qn_y(jq) = -SQRT(tidft_env%mat_phi(cur_state, cur_state)*tidft_env%mat_phi(jq, jq))* &
-                             tidft_env%mat_phi_inv(jq, cur_state)
-                  qn_mu(jq) = gauge_sign*tidft_env%overlap_multipliers(jq)
+            IF (sec_on) THEN
+               ! aeph: secant dual step on the residual of the fixed step,
+               ! aeph: y_J = -SQRT(Phi_II*Phi_JJ)*(Phi^-1)_JI (~ g_IJ). With nu_J = mu_J + 2 C_P y_J the
+               ! aeph: linear dual model nu_J = mu*_J - K_J y_J does not depend on C_P; the step is
+               ! aeph: mu_J <- nu_J + K_J y_J. K0 = 2(lambda_dual - C_P) = -2*shift reproduces the fixed step
+               sec_k0 = 2.0_dp*(lambda_dual - cp_before)
+               DO jq = 1, sec_n
+                  sec_y(jq) = -SQRT(tidft_env%mat_phi(cur_state, cur_state)*tidft_env%mat_phi(jq, jq))* &
+                              tidft_env%mat_phi_inv(jq, cur_state)
+                  sec_mu_old(jq) = gauge_sign*tidft_env%overlap_multipliers(jq)
+                  sec_nu(jq) = sec_mu_old(jq) + 2.0_dp*cp_before*sec_y(jq)
                ENDDO
-               IF (.NOT. qn_started) THEN
-                  ! aeph: K0 from the curvature shift, so the first step is the fixed step 2*lambda_dual*y
-                  qn_k(:, :) = 0.0_dp
-                  DO jq = 1, qn_n
-                     qn_k(jq, jq) = 2.0_dp*(lambda_dual - cp_before)
-                  ENDDO
-                  qn_kgood(:, :) = qn_k(:, :)
-                  qn_started = .TRUE.
-               ENDIF
-               IF (qn_have_prev) THEN
-                  qn_mu_prev(:) = gauge_sign*qn_mu_prev(:)
-                  qn_y_prev(:) = gauge_sign*qn_y_prev(:)
-               ENDIF
-               qn_rise = qn_have_prev .AND. (residual_prev .GE. 0.0_dp) .AND. (residual .GT. residual_prev)
-               sg_fired = .FALSE.
-               IF (qn_rise .AND. .NOT. qn_backtracked) THEN
-                  ! aeph: the residual rose after a QN step: go back halfway towards the last good
-                  ! aeph: multipliers and restore the last good K; the secant history stays there
-                  tidft_env%overlap_multipliers(1:qn_n) = qn_mu_prev(:) + 0.5_dp*(qn_mu(:) - qn_mu_prev(:))
-                  qn_step(:) = tidft_env%overlap_multipliers(1:qn_n) - qn_mu(:)
-                  qn_k(:, :) = qn_kgood(:, :)
-                  qn_backtracked = .TRUE.
-                  qn_slow = 0
-                  qn_action = "BACKTRACK"
-               ELSE
-                  ! aeph: the backtracked point did not help either: grow C_P (K carries over)
-                  IF (qn_rise) sg_fired = .TRUE.
-                  qn_h(:, :) = qn_k(:, :)
-                  DO jq = 1, qn_n
-                     qn_h(jq, jq) = qn_h(jq, jq) + 2.0_dp*cp_before
-                  ENDDO
-                  qn_action = "FIXED"
-                  IF (qn_have_prev) THEN
-                     ! aeph: secant in nu = mu + 2 C_P y (C_P independent): H dy = -dnu with
-                     ! aeph: dnu = dmu + 2 C_P dy + 2 (C_P - C_P,prev) y_prev
-                     qn_dmu(:) = qn_mu(:) - qn_mu_prev(:) + 2.0_dp*(cp_before - qn_cp_prev)*qn_y_prev(:)
-                     qn_dy(:) = qn_y(:) - qn_y_prev(:)
-                     qn_dd = DOT_PRODUCT(qn_dy, qn_dy)
-                     qn_action = "NOISE"
-                     IF (ABS(eps_solved - qn_eps_prev) .GT. 1.0E-12_dp*eps_solved) THEN
-                        qn_action = "TOLCHANGE"
-                     ELSE IF (SQRT(qn_dd) .GE. MAX(1.0E-6_dp, 0.05_dp*SQRT(DOT_PRODUCT(qn_y_prev, qn_y_prev)))) THEN
-                        ! aeph: type-II Broyden (positive denominator): H_new = H - (dmu + H dy) dy^T/(dy^T dy)
-                        qn_hdy(:) = MATMUL(qn_h, qn_dy)
-                        DO kq = 1, qn_n
-                           qn_htry(:, kq) = qn_h(:, kq) - (qn_dmu(:) + qn_hdy(:))*qn_dy(kq)/qn_dd
-                        ENDDO
-                        ! aeph: accept only if the symmetric part of H - C_P I is positive definite
-                        qn_sym(:, :) = 0.5_dp*(qn_htry(:, :) + TRANSPOSE(qn_htry(:, :)))
-                        DO jq = 1, qn_n
-                           qn_sym(jq, jq) = qn_sym(jq, jq) - cp_before
-                        ENDDO
-                        CALL tidft_pp_spd_inverse(qn_sym, qn_n, qn_ok)
-                        IF (qn_ok) THEN
-                           qn_h(:, :) = qn_htry(:, :)
-                           qn_k(:, :) = qn_h(:, :)
-                           DO jq = 1, qn_n
-                              qn_k(jq, jq) = qn_k(jq, jq) - 2.0_dp*cp_before
-                           ENDDO
-                           qn_action = "ACCEPT"
-                        ELSE
-                           qn_action = "REJECT"
+               sec_jstar = MAXLOC(ABS(sec_y), 1)
+               sec_learned(:) = .FALSE.
+               sec_full(:) = .FALSE.
+               sec_nonconvex = .FALSE.
+               sec_rise = .FALSE.
+               sec_same = .FALSE.
+               sec_clipped_star = .FALSE.
+               sec_kt_star = 0.0_dp
+               sec_nlearn = 0
+               IF (.NOT. sec_have_prev) sec_known(:) = .FALSE.
+               IF (sec_have_prev) THEN
+                  ! aeph: the history is in the gauge of the last update
+                  sec_y_prev(:) = gauge_sign*sec_y_prev(:)
+                  sec_nu_prev(:) = gauge_sign*sec_nu_prev(:)
+                  sec_same = (sec_y(sec_jstar)*sec_y_prev(sec_jstar) .GT. 0.0_dp)
+                  sec_rise = sec_same .AND. (residual .GT. residual_prev)
+                  IF (sec_rise) THEN
+                     ! aeph: the largest overlap grew without a sign change: the linear model failed;
+                     ! aeph: restart the secant from this point with the fixed step (and grow C_P)
+                     sec_known(:) = .FALSE.
+                  ELSE
+                     ! aeph: learn K_J only on active constraints whose y_J moved above the noise
+                     ! aeph: (absolute floor, so slow contraction does not block the secant)
+                     sec_floor = MAX(0.02_dp*tidft_env%allowed_max_norm_phi_mI, eps_solved, sec_eps_prev)
+                     sec_ymax_prev = MAXVAL(ABS(sec_y_prev(:)))
+                     DO jq = 1, sec_n
+                        sec_dy = sec_y(jq) - sec_y_prev(jq)
+                        IF (ABS(sec_y_prev(jq)) .GE. MAX(0.1_dp*tidft_env%allowed_max_norm_phi_mI, &
+                                                          0.1_dp*sec_ymax_prev) .AND. &
+                            ABS(sec_dy) .GE. sec_floor) THEN
+                           sec_kt = -(sec_nu(jq) - sec_nu_prev(jq))/sec_dy
+                           IF (jq .EQ. sec_jstar) sec_kt_star = sec_kt
+                           IF (sec_kt .GT. -cp_before) THEN
+                              sec_k(jq) = sec_kt
+                              sec_known(jq) = .TRUE.
+                              sec_learned(jq) = .TRUE.
+                              sec_nlearn = sec_nlearn + 1
+                           ELSE IF (jq .EQ. sec_jstar) THEN
+                              ! aeph: K <= -C_P: the penalty is below the convexity threshold
+                              sec_nonconvex = .TRUE.
+                           ENDIF
                         ENDIF
+                     ENDDO
+                  ENDIF
+               ENDIF
+               ! aeph: mu_J = nu_J + K0 y_J + extrapolation beyond the fixed step, limited to
+               ! aeph: MULTIPLIER_SECANT_TRUST times the last change of nu_J
+               DO jq = 1, sec_n
+                  sec_ext = 0.0_dp
+                  IF (sec_known(jq)) THEN
+                     sec_ext = (sec_k(jq) - sec_k0)*sec_y(jq)
+                     sec_lim = tidft_env%multiplier_secant_trust*ABS(sec_nu(jq) - sec_nu_prev(jq))
+                     IF (ABS(sec_ext) .GT. sec_lim) THEN
+                        sec_ext = SIGN(sec_lim, sec_ext)
+                        IF (jq .EQ. sec_jstar) sec_clipped_star = .TRUE.
+                     ELSE
+                        sec_full(jq) = sec_learned(jq)
                      ENDIF
                   ENDIF
-                  qn_step(:) = MATMUL(qn_h, qn_y)
-                  tidft_env%overlap_multipliers(1:qn_n) = qn_mu(:) + qn_step(:)
-                  qn_mu_prev(:) = qn_mu(:)
-                  qn_y_prev(:) = qn_y(:)
-                  qn_cp_prev = cp_before
-                  qn_eps_prev = eps_solved
-                  qn_have_prev = .TRUE.
-                  IF (.NOT. qn_rise) THEN
-                     qn_kgood(:, :) = qn_k(:, :)
-                     qn_backtracked = .FALSE.
-                  ENDIF
-                  ! aeph: slow-contraction fallback (no cap): grow C_P after 3 consecutive updates
-                  ! aeph: whose residual fell by less than MULTIPLIER_SAFEGUARD_RATIO
-                  IF (residual_prev .GE. 0.0_dp .AND. &
-                      residual .GT. tidft_env%multiplier_safeguard_ratio*residual_prev) THEN
-                     qn_slow = qn_slow + 1
-                  ELSE
-                     qn_slow = 0
-                  ENDIF
-                  IF (qn_slow .GE. 3) THEN
-                     sg_fired = .TRUE.
-                     qn_slow = 0
-                  ENDIF
+                  tidft_env%overlap_multipliers(jq) = sec_nu(jq) + sec_k0*sec_y(jq) + sec_ext
+               ENDDO
+               ! aeph: C_P grows only if the model failed (rise; slow after a full secant step on J*),
+               ! aeph: if J* is nonconvex, or if J* has no measurable secant (old rule)
+               sec_slow = (residual_prev .GE. 0.0_dp) .AND. &
+                          (residual .GT. tidft_env%multiplier_safeguard_ratio*residual_prev)
+               sg_fired = sec_rise .OR. sec_nonconvex .OR. &
+                          (sec_slow .AND. .NOT. sec_learned(sec_jstar)) .OR. &
+                          (sec_slow .AND. sec_same .AND. sec_full_prev(sec_jstar))
+               ! aeph: action on J* for the MULT-SECANT line
+               IF (sec_rise) THEN
+                  sec_action = "RESET"
+               ELSE IF (sec_nonconvex) THEN
+                  sec_action = "NONCONVEX"
+               ELSE IF (.NOT. sec_known(sec_jstar)) THEN
+                  sec_action = "FIXED"
+               ELSE IF (sec_clipped_star) THEN
+                  sec_action = "TRUST"
+               ELSE
+                  sec_action = "SECANT"
                ENDIF
+               sec_k_star = sec_k0
+               IF (sec_known(sec_jstar)) sec_k_star = sec_k(sec_jstar)
+               sec_ratio = 0.0_dp
+               IF (ABS(sec_y(sec_jstar)) .GT. 0.0_dp) &
+                  sec_ratio = (tidft_env%overlap_multipliers(sec_jstar) - sec_mu_old(sec_jstar))/ &
+                              (2.0_dp*cp_before*sec_y(sec_jstar))
+               ! aeph: history for the next update, in the gauge of this update
+               sec_y_prev(:) = sec_y(:)
+               sec_nu_prev(:) = sec_nu(:)
+               sec_full_prev(:) = sec_full(:)
+               sec_eps_prev = eps_solved
+               sec_have_prev = .TRUE.
             ELSE
                DO stateJ = 1, cur_state - 1
                   tidft_env%overlap_multipliers(stateJ) = &
@@ -777,14 +784,17 @@ CONTAINS
                   cp_before, tidft_env%interstate_nonorthogonality_penalty_coeff, &
                   lambda_dual, mult_shift, shift_src, sg_fired, NINT(gauge_sign), &
                   current_eps_scf
-               ! aeph: 3 - quasi-Newton action, range of diag(H)/2 (effective lambda per pair),
-               ! aeph: largest |dmu| of this update and the slow-update counter
-               IF (qn_on) THEN
-                  qn_hmin = 0.5_dp*MINVAL((/(qn_k(jq, jq), jq=1, qn_n)/)) + cp_before
-                  qn_hmax = 0.5_dp*MAXVAL((/(qn_k(jq, jq), jq=1, qn_n)/)) + cp_before
-                  qn_stepmax = MAXVAL(ABS(qn_step(:)))
-                  WRITE (unit_nr, '(T2,A19,2I5,1X,A9,3ES12.4,I3)') "MULT-QN:", cur_state, iteration, &
-                     qn_action, qn_hmin, qn_hmax, qn_stepmax, qn_slow
+               ! aeph: secant line: J* (largest |y_J|), y_J*, measured secant Kt (0 = none),
+               ! aeph: K used, step/(2 C_P y) on J* (1 = plain step), number of K_J learned, action
+               IF (sec_on) THEN
+                  IF (residual_prev .LT. 0.0_dp) THEN
+                     WRITE (unit_nr, '(T2,A19,3A5,4A12,A4,1X,A9)') &
+                        "MULT-SECANT", "St", "It", "J*", "y_J*", "K_meas", "K_used", "step/fix", &
+                        "nK", "action"
+                  ENDIF
+                  WRITE (unit_nr, '(T2,A19,3I5,4ES12.4,I4,1X,A9)') "MULT-SECANT:", cur_state, &
+                     iteration, sec_jstar, sec_y(sec_jstar), sec_kt_star, sec_k_star, sec_ratio, &
+                     sec_nlearn, sec_action
                ENDIF
             ENDIF
             residual_prev = residual
@@ -890,10 +900,10 @@ CONTAINS
 
       ! aeph: 2b - the penalty preconditioner vectors belong to this state only
       CALL tidft_pp_release(tidft_env)
-      ! aeph: 3 - quasi-Newton state of this state
-      IF (qn_on) THEN
-         DEALLOCATE (qn_mu, qn_y, qn_mu_prev, qn_y_prev, qn_dmu, qn_dy, qn_hdy, qn_step)
-         DEALLOCATE (qn_k, qn_kgood, qn_h, qn_htry, qn_sym)
+      ! aeph: secant history of this state
+      IF (sec_on) THEN
+         DEALLOCATE (sec_k, sec_y, sec_nu, sec_y_prev, sec_nu_prev, sec_mu_old)
+         DEALLOCATE (sec_known, sec_learned, sec_full, sec_full_prev)
       ENDIF
 
       tidft_env%tidft_optimizer_pcg%eps_error = save_eps_scf

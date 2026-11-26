@@ -306,10 +306,13 @@ CONTAINS
       CALL section_vals_val_get(penalty_section, &
                                 "MULTIPLIER_CURVATURE_AUTO", &
                                 l_val=tidft_env%multiplier_curvature_auto)
-      ! aeph: 3 - quasi-Newton (Broyden) dual step
+      ! aeph: secant dual step
       CALL section_vals_val_get(penalty_section, &
-                                "MULTIPLIER_QUASI_NEWTON", &
-                                l_val=tidft_env%multiplier_quasi_newton)
+                                "MULTIPLIER_SECANT", &
+                                l_val=tidft_env%multiplier_secant)
+      CALL section_vals_val_get(penalty_section, &
+                                "MULTIPLIER_SECANT_TRUST", &
+                                r_val=tidft_env%multiplier_secant_trust)
       ! aeph: the multiplier settings are checked only when the multiplier term is used
       IF (tidft_env%multiplier_component) THEN
          ! aeph: a negative shift would enlarge the dual step
@@ -327,9 +330,12 @@ CONTAINS
          IF (.NOT. tidft_env%loss_function_components(1)) THEN
             CPWARN("MULTIPLIER_COMPONENT makes no dual updates with ENERGY_COMPONENT=.FALSE.")
          ENDIF
-      ELSE IF (tidft_env%multiplier_curvature_auto .OR. tidft_env%multiplier_quasi_newton .OR. &
+         IF (tidft_env%multiplier_secant .AND. tidft_env%multiplier_secant_trust .LE. 0.0_dp) THEN
+            CPABORT("MULTIPLIER_SECANT_TRUST must be > 0")
+         ENDIF
+      ELSE IF (tidft_env%multiplier_curvature_auto .OR. tidft_env%multiplier_secant .OR. &
                tidft_env%multiplier_curvature_shift .NE. 0.0_dp) THEN
-         CPWARN("MULTIPLIER_CURVATURE_*/MULTIPLIER_QUASI_NEWTON are ignored without MULTIPLIER_COMPONENT")
+         CPWARN("MULTIPLIER_CURVATURE_*/MULTIPLIER_SECANT are ignored without MULTIPLIER_COMPONENT")
       ENDIF
       CALL section_vals_val_get(penalty_section, &
                                 "MULTIPLIER_INNER_TOL_FACTOR", &

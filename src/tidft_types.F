@@ -200,8 +200,11 @@ MODULE tidft_types
       LOGICAL                                            :: multiplier_curvature_auto = .FALSE.
       LOGICAL                                            :: multiplier_capture_de = .FALSE.
       REAL(KIND=dp)                                      :: multiplier_delta_e = 0.0_dp
-      ! aeph: 3 - MULTIPLIER_QUASI_NEWTON: Broyden dual step mu <- mu + H y, H = 2 C_P I + K
-      LOGICAL                                            :: multiplier_quasi_newton = .FALSE.
+      ! aeph: MULTIPLIER_SECANT: per-constraint secant dual step mu_J <- nu_J + K_J y_J, with K_J
+      ! aeph: from nu = mu + 2 C_P y = mu* - K y over the last two updates (C_P independent);
+      ! aeph: the extrapolation beyond the fixed step is limited to MULTIPLIER_SECANT_TRUST*|dnu_J|
+      LOGICAL                                            :: multiplier_secant = .FALSE.
+      REAL(KIND=dp)                                      :: multiplier_secant_trust = 4.0_dp
       ! aeph: 2b - Gauss-Newton term of the interstate penalty in the PCG preconditioner
       ! aeph: (Woodbury, TIDFT_OPTIMIZER_PCG%PRECONDITIONER_PENALTY). u_J = dg_IJ/dvar (J < I) are
       ! aeph: captured at the evaluation preceding a preconditioner rebuild; Y_J = P0^-1 u_J and
